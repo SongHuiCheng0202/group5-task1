@@ -1,0 +1,4 @@
+<launch>
+  <rosparam command="load" file="$(find circle_group5)/config/circle.yaml"/>
+  <node pkg="circle_group5" type="circle_node" name="circle_node" output="screen"/>
+</launch>

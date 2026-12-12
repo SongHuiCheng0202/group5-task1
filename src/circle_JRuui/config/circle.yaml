@@ -1,0 +1,30 @@
+# 柱心（takeoff 系）：起飞点在柱心右侧 1.2m
+center_x: -1.2
+center_y: 0.0
+
+# 绕飞半径 [m]，不要小于 0.90
+radius: 1.00
+
+# 绕飞高度 [m]
+altitude: 0.8
+
+# 切向速度 [m/s]
+speed: 1.6
+
+# 圈数
+laps: 10
+
+# 1=自动 OFFBOARD/解锁；实飞建议 0，由遥控器操作
+if_debug: 0
+
+# 径向位置修正增益
+kp_radial: 1.5
+
+# 速度上限
+max_speed: 2.2
+
+# 到圆周起点的误差
+approach_err: 0.08
+
+# 起飞后等待
+takeoff_hold: 0.5
