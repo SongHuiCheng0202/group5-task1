@@ -1,0 +1,10 @@
+<launch>
+  <arg name="world" default="$(find circle_sim)/worlds/circle.world" />
+
+  <include file="$(find px4)/launch/mavros_posix_sitl.launch">
+    <arg name="world" value="$(arg world)" />
+  </include>
+  
+  export ROS_PACKAGE_PATH=$ROS_PACKAGE_PATH:$HOME/PX4-Autopilot
+  export ROS_PACKAGE_PATH=$ROS_PACKAGE_PATH:$HOME/PX4-Autopilot/Tools/simulation/gazebo-classic/sitl_gazebo-classic
+</launch>
