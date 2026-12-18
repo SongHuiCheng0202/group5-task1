@@ -1,4 +1,8 @@
 <launch>
+  <!-- 参数全部来自 config/circle.yaml；if_debug 可在命令行覆盖：
+       实飞默认 0（遥控器切 OFFBOARD/解锁）；仿真时传 if_debug:=1（节点自动 OFFBOARD/解锁） -->
+  <arg name="if_debug" default="0"/>
   <rosparam command="load" file="$(find circle_group5)/config/circle.yaml"/>
-  <node pkg="circle_group5" type="circle_node" name="circle_node" output="screen"/>
+  <param name="if_debug" value="$(arg if_debug)"/>
+  <node pkg="circle_group5" type="circle_node_1" name="circle_node_1" output="screen"/>
 </launch>
