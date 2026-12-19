@@ -16,7 +16,7 @@ set -e
 # 三个窗格：
 #   Pane 0 : roscore
 #   Pane 1 : sleep 3; roslaunch fly_demo utils.launch       （飞控连接、雷达和定位）
-#   Pane 2 : sleep 8; source 工作空间; roslaunch circle_group5 circle.launch
+#   Pane 2 : sleep 8; source 工作空间; roslaunch circle_jruui circle.launch
 #            （本组绕圆任务：takeoff 系绕方柱十圈 + 精准降落；
 #              实飞 circle.yaml 里 if_debug=0，OFFBOARD/解锁由遥控器操作）
 #
@@ -51,7 +51,7 @@ tmux send-keys -t "$SESSION:main_nodes.1" 'sleep 3; roslaunch fly_demo utils.lau
 
 # Pane 2：本组绕圆任务（实飞由遥控器切 OFFBOARD/解锁，故不加 if_debug:=1）。
 tmux split-window -h -t "$SESSION:main_nodes.1" zsh
-tmux send-keys -t "$SESSION:main_nodes.2" "sleep 8; source $WS_DIR/devel/setup.zsh --extend; roslaunch circle_group5 circle.launch" C-m
+tmux send-keys -t "$SESSION:main_nodes.2" "sleep 8; source $WS_DIR/devel/setup.zsh --extend; roslaunch circle_jruui circle.launch" C-m
 
 # 整理分屏并打开会话。
 tmux select-layout -t "$SESSION:main_nodes" tiled

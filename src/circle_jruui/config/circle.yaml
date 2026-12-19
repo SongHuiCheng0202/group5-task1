@@ -1,5 +1,5 @@
 # ===========================================================================
-#  circle_group5 / circle_node 参数
+#  circle_jruui / circle_node_1 参数
 #  位置量均为 takeoff 系：原点 = 锁存的起飞点，轴与 odom 平行
 # ===========================================================================
 
@@ -9,42 +9,31 @@ center_x: 1.2
 center_y: 0.0
 
 # 绕飞半径 [m]，不要小于 0.90
-radius: 1.00
+radius: 1.10
 
 # 绕飞高度 [m]
-altitude: 0.8
+altitude: 1.2
 
 # 名义切向速度 [m/s]
-
-#1.6绝对ok，这里我冒险调到3.2
-#3.2好像仿真也ok，我直接调到4.0
-speed: 4.0
+speed: 3.7
 
 # 圈数
 laps: 10
 
 # 1=自动 OFFBOARD/解锁；实飞建议 0，由遥控器操作
-if_debug: 0
+if_debug: 1
 
 # 绕圈速度上限 [m/s]：约束角速度 w <= max_speed / radius
-
-# 2.2绝对ok，这里我冒险调到4.0
-# 4.0好像仿真也ok，我直接调到5.0
-max_speed: 5.0
+max_speed: 4.5
 
 # 绕圈向心加速度上限 [m/s^2]：约束 w <= sqrt(max_acc / radius)
 # speed=1.6、radius=1.00 需要向心 v^2/r = 2.56，max_acc 至少 2.6，建议留 30%~50% 余量
-# ⚠ 这两个值只用于绕圈！点对点巡航 mission_pos_cruise 用代码内保守值
-#   CRUISE_V_MAX=0.6 / CRUISE_A_MAX=0.3（共用 4.0 会导致短距离进圆起点震荡）
+# 这两个值只用于绕圈 w_cap；起飞/进圆/刹停走 mission_pos_cruise（位置控制+速度前馈，用 CRUISE_V_MAX/A_MAX）
+max_acc: 7.5
 
-# 4.0绝对ok，这里我冒险调到6.0
-# 6.0好像仿真也ok，我直接调到8.0(上面那俩其实根本不用动，算一下就会发现到满加速度都到不了设定速度)
-# 8.0好像仿真也ok，我直接调到10.0
-max_acc: 10.0
-
-# 到点判定位置阈值 [m] = 8 cm（给 TAKEOFF 用；mission_circle 内部用 ARRIVE_POS_TOL=0.08）
-# 偏航阈值 0.15 rad、连续保持时间 1.0 s 在 circle.h 里固定
-approach_err: 0.08
+# 到点判定位置 tolerance [m] = 8 cm（给 TAKEOFF 用；mission_circle 内部用 ARRIVE_POS_TOL=0.08）
+# 偏航阈值 0.1 rad 在 mission_pos_cruise 里固定；连续保持时间 HOLD_SEC=1.0 s 只用于 circle_done
+approach_err: 0.13
 
 # 起飞到位后悬停等待 [s]
 takeoff_hold: 0.5

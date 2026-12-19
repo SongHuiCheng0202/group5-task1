@@ -1,0 +1,11 @@
+<launch>
+  <!-- 参数来自 config/circle.yaml；
+       实飞 if_debug=0（遥控器切 OFFBOARD/解锁）；
+       仿真时命令行传 if_debug:=1（节点自动 OFFBOARD+解锁） -->
+  <arg name="if_debug" default="0"/>
+
+  <rosparam command="load" file="$(find circle_xj_simple)/config/circle.yaml"/>
+  <param name="if_debug" value="$(arg if_debug)"/>
+
+  <node pkg="circle_xj_simple" type="circle_node" name="circle_node" output="screen"/>
+</launch>
