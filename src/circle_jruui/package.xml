@@ -1,6 +1,6 @@
 <?xml version="1.0"?>
 <package format="2">
-  <name>circle_group5</name>
+  <name>circle_jruui</name>
   <version>0.0.1</version>
   <description>Circle around a square pillar 10 laps (takeoff frame, PLL feedforward circle + precision land)</description>
 

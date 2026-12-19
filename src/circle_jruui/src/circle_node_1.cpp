@@ -23,7 +23,8 @@
 //   TAKEOFF : 起飞点竖直升到 altitude，保持起飞朝向 init_yaw_take_off（不转向）
 //   HOLD    : 起飞到位后悬停 takeoff_hold 秒
 //   CIRCLE  : mission_circle —— 飞到圆起点（此时转成切向偏航）→ 绕圈 → 终点刹停保持
-//   LAND    : precision_land —— 刹车 → 定点下降 → AUTO.LAND → 触地/上锁
+//   LAND    : precision_land —— 位置控制：锁 xy/yaw、z 目标设为起飞点下方 0.15 m，
+//             落地（上锁/贴地）或超时 5 s 后完成
 //   DONE    : 任务结束退出
 enum State { TAKEOFF, HOLD, CIRCLE, LAND, DONE };
 
@@ -53,7 +54,7 @@ int main(int argc, char** argv)
     nh.param("laps", laps, 10);
     nh.param("if_debug", if_debug, 0);
     // 绕圈限幅写入 circle.h 的 MISSION_V_MAX / MISSION_A_MAX，仅用于 mission_circle
-    // （点对点巡航 mission_pos_cruise 用 circle.h 内的保守值 CRUISE_V_MAX / CRUISE_A_MAX）
+    // （起飞/进圆/刹停走 mission_pos_cruise：位置控制+三次速度前馈，限幅用 CRUISE_V_MAX/A_MAX）
     nh.param<float>("max_speed", MISSION_V_MAX, 2.2f);
     nh.param<float>("max_acc", MISSION_A_MAX, 4.0f);
     nh.param("approach_err", approach_err, 0.08);
@@ -233,8 +234,8 @@ int main(int argc, char** argv)
         // ---------------- 降落 ----------------
         case LAND:
         {
-            // 整个降落过程（刹车 → 定点缓慢下降 → AUTO.LAND → 触地/上锁判定）都在
-            // circle.h 的 precision_land() 里，节点只调用并记录总时间。
+            // 降落由 circle.h 的 precision_land() 做位置控制（锁 xy/yaw，z 目标设在
+            // 起飞点下方 0.15 m；落地/贴地或超时 5 s 后返回 true），节点只记录总时间。
             if (precision_land())
             {
                 if (off_ground)

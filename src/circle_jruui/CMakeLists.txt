@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.0.2)
-project(circle_group5)
+project(circle_jruui)
 
 find_package(catkin REQUIRED COMPONENTS
   roscpp

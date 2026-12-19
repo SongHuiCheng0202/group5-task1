@@ -26,7 +26,7 @@ set -e
 #   Pane 1 : 上面那套环境 + roslaunch circle_sim circle_sim.launch
 #            （内含 $(find px4)/launch/mavros_posix_sitl.launch：
 #              PX4 SITL + Gazebo + MAVROS，世界 circle_sim/worlds/circle.world）
-#   Pane 2 : sleep 15 后 source 工作空间 + roslaunch circle_group5 circle.launch if_debug:=1
+#   Pane 2 : sleep 15 后 source 工作空间 + roslaunch circle_jruui circle.launch if_debug:=1
 #            （仿真没有遥控器，if_debug:=1 让节点自动 OFFBOARD、自动解锁）
 #
 # 退出：Ctrl-b d 暂离界面；tmux kill-session -t ros_sim 结束全部进程。
@@ -104,7 +104,7 @@ tmux send-keys -t "$SESSION:sim.1" "$SIM_CMD" C-m
 
 # Pane 2：本组绕圆任务；仿真没有遥控器，if_debug:=1 让节点自动 OFFBOARD/解锁。
 tmux split-window -h -t "$SESSION:sim.1" bash
-tmux send-keys -t "$SESSION:sim.2" "sleep 15; source $WS_DIR/devel/setup.bash --extend; roslaunch circle_group5 circle.launch if_debug:=1" C-m
+tmux send-keys -t "$SESSION:sim.2" "sleep 15; source $WS_DIR/devel/setup.bash --extend; roslaunch circle_jruui circle.launch if_debug:=1" C-m
 
 # 整理分屏并打开会话。
 tmux select-layout -t "$SESSION:sim" tiled

@@ -10,6 +10,7 @@
 #include <nav_msgs/Odometry.h>
 #include <tf/transform_datatypes.h>
 #include <math.h>
+#include <cstdint>
 
 #define ALTITUDE 0.8f
 
@@ -51,6 +52,23 @@ void local_pos_cb(const nav_msgs::Odometry::ConstPtr &msg)
 	}
 }
 
+// 角度折到 (−π, π]：角差（yaw 误差 / PLL 相位差）计算统一用它，跨 ±π 不会跳变。
+inline double wrapPi(double a)
+{
+	while (a >  M_PI) a -= 2.0 * M_PI;
+	while (a < -M_PI) a += 2.0 * M_PI;
+	return a;
+}
+
+// ===========================================================================
+//  setpoint_raw.type_mask 具名常量（bit 含义：1/2/4=忽略位置, 8/16/32=忽略速度,
+//  64/128/256=忽略加速度, 1024=忽略 yaw, 2048=忽略 yaw_rate）
+// ===========================================================================
+// 位置 + yaw：忽略速度/加速度/yaw_rate（位置保持、悬停、降落用）
+static constexpr uint16_t MASK_POS_YAW     = 8 + 16 + 32 + 64 + 128 + 256 + 2048;
+// 位置 + 速度前馈 + yaw：仅忽略加速度/yaw_rate（点对点巡航用）
+static constexpr uint16_t MASK_POS_VEL_YAW = 64 + 128 + 256 + 2048;
+
 // ===========================================================================
 //  通用“连续保持”计时器：条件连续成立 HOLD_SEC 秒才返回一次 true；
 //  中途任何一拍不满足即清零重新计时。
@@ -90,21 +108,27 @@ public:
 };
 
 // ===========================================================================
-//  点对点三次速度曲线巡航（mission_pos_cruise）
+//  点对点巡航（位置控制 + 速度曲线前馈）—— 起飞 / 到圆起点 / 终点刹停统一走这里
 //
-//  - 目标 (x, y, z) 为 takeoff 系；实际位置读 odom 后减起飞点偏移再比较；
-//  - 只发 velocity + yaw（type_mask 忽略 position / acceleration / yaw_rate）；
-//  - 距离 d 与临界距离 d0 比较：
-//        d >= d0 : 匀速 set_V_max
-//        d <  d0 : smoothstep(3r² - 2r³) 从 set_V_max 平滑降到 0（r = d/d0）
-//    d0 = 0.990209 * V_max² / A_max；若起始距离 < d0，则按剩余距离反推实际
-//    可用 V_max，保证加减速不超 A_max；
-//  - 末端 0.8 m 内叠加最低趋近速度 0.10~0.35 m/s，避免曲线末端趋零；
-//  - 到位判定：|Δx|,|Δy|,|Δz| < error_max、|yaw_error| < ARRIVE_YAW_TOL、
-//    实际速度 < ARRIVE_SPEED_TOL，并且必须【连续 HOLD_SEC=1.0 s】才返回 true；
-//    误差带内速度发 0 并复位曲线（离开误差带会重新规划剩余距离）。
+//  控制模式：PX4 始终处于位置控制（position + velocity 前馈 + yaw 有效），
+//      v_sp = v_ff + Kp_pos·(p_target − p)
+//  每拍持续发位置点（p_target 的 odom 绝对坐标），速度由三次曲线按剩余距离给前馈。
+//  type_mask = 64 + 128 + 256 + 2048：只忽略加速度与 yaw_rate（position/velocity/yaw 有效），
+//  不再使用纯速度模式 → z 轴始终有位置环托底，不会失去高度环而掉高。
+//
+//  - 目标 (x, y, z) 为 takeoff 系；position setpoint 写回 odom（加起飞点偏移）；
+//  - 速度前馈 v_ff：
+//        d >= d0 : set_V_max
+//        d <  d0 : set_V_max·smoothstep(3r² − 2r³)，r = d/d0
+//    d0 = 0.990209·V_max²/A_max；起始距离 < d0 时按剩余距离反推实际可用 V_max，
+//    保证加减速不超过 A_max；
+//  - 已删除“到点带内速度归零”：三次曲线本身随 d→0 平滑趋零，到位后由位置环守住目标点；
+//  - 已删除原“末端 0.8 m 最低趋近速度 0.10~0.35 m/s”：那是纯速度模式防爬不到位的补丁，
+//    现在位置环会自己收尾；保留它会与位置环叠加出 v_ff/Kp≈10 cm 稳态偏差（> 8 cm 到位带），
+//    导致永远判不到位；
+//  - 到位判定：|Δx|,|Δy|,|Δz| < error_max、|yaw_err| < ARRIVE_YAW_TOL、
+//    实际速度 < ARRIVE_SPEED_TOL，连续保持 HOLD_SEC(1.0 s) 才返回 true。
 // ===========================================================================
-
 // 绕圈上限（只给 mission_circle 的 w_cap 用；由节点从 yaml 的 max_speed/max_acc 写入）
 // ⚠ 不要给点对点巡航共用：短距离（如 0.2 m）用 A_max=4 会算出 ~0.9 m/s，
 //   误差带边界仍有 0.45 m/s，入带即切 0 + 速度环滞后 → 冲出再拉回，形成震荡。
@@ -174,7 +198,7 @@ bool mission_velicity_cruise(float x, float y, float z, float target_yaw,
 		fabs(now_distance_x) < error_max &&
 		fabs(now_distance_y) < error_max &&
 		fabs(now_distance_z) < error_max;
-	const double yaw_error = atan2(sin(target_yaw - yaw), cos(target_yaw - yaw));
+	const double yaw_error = wrapPi(target_yaw - yaw);
 	// “保持在一个位置”同时要求实际速度已降下来，避免在误差带内晃动凑满计时、
 	// 带着残余速度交接给绕圈。
 	const double speed_now = sqrt(local_pos.twist.twist.linear.x * local_pos.twist.twist.linear.x +
@@ -183,280 +207,119 @@ bool mission_velicity_cruise(float x, float y, float z, float target_yaw,
 	const bool arrival_condition = in_position && fabs(yaw_error) < ARRIVE_YAW_TOL &&
 									speed_now < ARRIVE_SPEED_TOL;
 	const bool arrived = mission_arrival_check.update(arrival_condition);
-
-	// 速度控制模式：忽略 position、acceleration、yaw_rate，只用 velocity + yaw
-	setpoint_raw.type_mask = 1 + 2 + 4 + 64 + 128 + 256 + 2048;
-	setpoint_raw.coordinate_frame = 1;
-	setpoint_raw.yaw = target_yaw;
-	setpoint_raw.header.stamp = ros::Time::now();
+	if (arrived) mission_arrival_check.reset();   // 返回 true 即清计时，重复调用同一目标会重新计 1 s
 
 	if (V_max < 0.05f) V_max = 0.05f;
 	if (A_max < 0.05f) A_max = 0.05f;
 
-	if (in_position)
+	// ---- 速度前馈：三次曲线（不再在到点带内清零，曲线随 d→0 自然趋零）----
+	if (!cruise_d_init_flag)
 	{
-		// 到位带内：零速度保持，复位曲线；若仍连续 HOLD_SEC 在带内才返回 true
-		setpoint_raw.velocity.x = 0.0;
-		setpoint_raw.velocity.y = 0.0;
-		setpoint_raw.velocity.z = 0.0;
-		cruise_d_init_flag = false;
-	}
-	else
-	{
-		if (!cruise_d_init_flag)
+		cruise_d0 = (0.990209 * V_max * V_max) / A_max;
+		cruise_d_raw = d;
+		if (cruise_d_raw < cruise_d0)
 		{
-			cruise_d0 = (0.990209 * V_max * V_max) / A_max;
-			cruise_d_raw = d;
-			if (cruise_d_raw < cruise_d0)
-			{
-				cruise_d0 = cruise_d_raw;
-				cruise_set_vmax = sqrt((cruise_d0 * A_max) / 0.990209);
-			}
-			else
-			{
-				cruise_set_vmax = V_max;
-			}
-			cruise_d_init_flag = true;
-		}
-
-		double want_v = cruise_set_vmax;
-		if (d < cruise_d0)
-		{
-			const double ratio = d / cruise_d0;
-			want_v = cruise_set_vmax * (3.0 * ratio * ratio - 2.0 * ratio * ratio * ratio);
-		}
-
-		// 末端 0.8 m：保证最低趋近速度 0.10~0.35 m/s
-		if (d < 0.8)
-		{
-			double terminal_v = 0.8 * d;
-			if (terminal_v < 0.10) terminal_v = 0.10;
-			if (terminal_v > 0.35) terminal_v = 0.35;
-			if (terminal_v > cruise_set_vmax) terminal_v = cruise_set_vmax;
-			if (want_v < terminal_v) want_v = terminal_v;
-		}
-
-		if (d > 1e-6)
-		{
-			setpoint_raw.velocity.x = want_v * now_distance_x / d;
-			setpoint_raw.velocity.y = want_v * now_distance_y / d;
-			setpoint_raw.velocity.z = want_v * now_distance_z / d;
+			cruise_d0 = cruise_d_raw;
+			cruise_set_vmax = sqrt((cruise_d0 * A_max) / 0.990209);
 		}
 		else
 		{
-			setpoint_raw.velocity.x = 0.0;
-			setpoint_raw.velocity.y = 0.0;
-			setpoint_raw.velocity.z = 0.0;
+			cruise_set_vmax = V_max;
 		}
+		cruise_d_init_flag = true;
 	}
 
-	const double cmd_speed = sqrt(setpoint_raw.velocity.x * setpoint_raw.velocity.x +
-								  setpoint_raw.velocity.y * setpoint_raw.velocity.y +
-								  setpoint_raw.velocity.z * setpoint_raw.velocity.z);
+	double want_v = cruise_set_vmax;
+	if (d < cruise_d0)
+	{
+		const double ratio = (cruise_d0 > 1e-9) ? (d / cruise_d0) : 0.0;
+		want_v = cruise_set_vmax * (3.0 * ratio * ratio - 2.0 * ratio * ratio * ratio);
+	}
+
+	double vx_cmd = 0.0, vy_cmd = 0.0, vz_cmd = 0.0;
+	if (d > 1e-6)
+	{
+		vx_cmd = want_v * now_distance_x / d;
+		vy_cmd = want_v * now_distance_y / d;
+		vz_cmd = want_v * now_distance_z / d;
+	}
+
+	// ---- 写 setpoint：位置控制（持续发目标点）+ 速度前馈 ----
+	// type_mask 忽略加速度与 yaw_rate：position + velocity + yaw 有效
+	setpoint_raw.type_mask = MASK_POS_VEL_YAW;
+	setpoint_raw.coordinate_frame = 1;
+	setpoint_raw.position.x = x + init_position_x_take_off;
+	setpoint_raw.position.y = y + init_position_y_take_off;
+	setpoint_raw.position.z = z + init_position_z_take_off;
+	setpoint_raw.velocity.x = vx_cmd;
+	setpoint_raw.velocity.y = vy_cmd;
+	setpoint_raw.velocity.z = vz_cmd;
+	setpoint_raw.acceleration_or_force.x = 0.0;   // 被 mask 忽略，顺手清零防残留
+	setpoint_raw.acceleration_or_force.y = 0.0;
+	setpoint_raw.acceleration_or_force.z = 0.0;
+	setpoint_raw.yaw = target_yaw;
+	setpoint_raw.header.stamp = ros::Time::now();
+
 	ROS_INFO_THROTTLE(0.5,
-		"cruise: set_V=(%.3f,%.3f,%.3f) |v|=%.3f now_takeoff=(%.2f,%.2f,%.2f) "
-		"target_takeoff=(%.2f,%.2f,%.2f) err=%.2f v_now=%.2f yaw_err=%.2f arrived=%d",
-		setpoint_raw.velocity.x, setpoint_raw.velocity.y, setpoint_raw.velocity.z, cmd_speed,
-		cur_x, cur_y, cur_z, x, y, z, d, speed_now, yaw_error, arrived ? 1 : 0);
+		"cruise: pos_target=(%.2f,%.2f,%.2f) v_ff=(%.3f,%.3f,%.3f) d=%.2f now=(%.2f,%.2f,%.2f) "
+		"v_now=%.2f yaw_err=%.2f arrived=%d",
+		x, y, z, vx_cmd, vy_cmd, vz_cmd, d, cur_x, cur_y, cur_z,
+		speed_now, yaw_error, arrived ? 1 : 0);
 
 	return arrived;
 }
 
-// mission_pos_cruise：位置目标为 takeoff 系，yaw 为绝对偏航。
-// V_max / A_max 使用独立的保守巡航值 CRUISE_V_MAX / CRUISE_A_MAX。
+// 到点位置控制接口：内部统一调用三次速度函数（位置控制 + 速度前馈）。
+// 目标位置为 takeoff 系，target_yaw 为绝对偏航；起飞 / 到圆起点 / 终点刹停都走它。
 bool mission_pos_cruise(float x, float y, float z, float target_yaw, float error_max)
 {
 	return mission_velicity_cruise(x, y, z, target_yaw, error_max,
 								   CRUISE_V_MAX, CRUISE_A_MAX);
 }
 
-// ===========================================================================
-//  精准降落（全流程都在头文件里；节点只需每拍调用 precision_land()）
-//
-//  用法：主循环 LAND 状态里：
-//      if (precision_land()) { /* 已落地/上锁，切 DONE */ }
-//
-//  三阶段状态机（状态保存在本文件）：
-//    [0] 刹车     : 锁当前 xy 与偏航，位置保持并清零速度/加速度
-//                   （清掉 mission_circle 残留的前馈），等水平速度降到
-//                   LAND_BRAKE_TOL 以下（或超时）。
-//    [1] 定点下降 : 固定 xy/yaw，位置目标以 LAND_DESCEND_SPEED 线性下降，
-//                   下降段同时给 vz 前馈（纯位置 P 跟踪斜坡有 v/Kp 的滞后）；
-//                   降到离地面 LAND_HANDOVER_Z 时交给飞控。
-//    [2] AUTO.LAND: 每 1 s 重试切 AUTO.LAND；等自动上锁或贴近地面静止
-//                   判落地；超时兜底返回 true 防卡死。
-//
-//  坐标：位置目标全部是 odom 绝对坐标（飞控 setpoint 只认 odom 系）；
-//        地面基准用 init_position_z_take_off（takeoff 原点 = 起飞点）。
-// ===========================================================================
-static constexpr double LAND_BRAKE_TOL        = 0.10;  // 水平速度低于此值算刹住 [m/s]
-static constexpr double LAND_BRAKE_TIMEOUT    = 3.0;   // 刹车最长等待 [s]
-static constexpr double LAND_DESCEND_SPEED    = 0.20;  // 下降速度 [m/s]
-static constexpr double LAND_HANDOVER_Z       = 0.25;  // 距地面多少米交给 AUTO.LAND [m]
-static constexpr double LAND_DESCEND_TIMEOUT  = 20.0;  // 下降最长等待 [s]
-static constexpr double LAND_AUTOLAND_TIMEOUT = 30.0;  // AUTO.LAND 最长等待 [s]
-
-static bool      pl_inited    = false;   // precision_land 内部状态是否已初始化
-static int       pl_phase     = 0;       // 0=刹车, 1=定点下降, 2=AUTO.LAND
-static double    pl_x         = 0.0;     // 降落锁定的 x（odom 绝对）
-static double    pl_y         = 0.0;     // 降落锁定的 y（odom 绝对）
-static double    pl_yaw       = 0.0;     // 降落锁定的偏航（绝对）
-static double    pl_z0        = 0.0;     // 开始下降时的高度
-static double    pl_ground_z  = 0.0;     // 起飞点地面高度（odom 绝对）
-static ros::Time pl_phase_t;             // 当前阶段开始时刻
-static bool      pl_mode_sent = false;   // AUTO.LAND 是否已成功下发
-static ros::Time pl_last_mode_req;       // 上次尝试切 AUTO.LAND 的时刻
-
+// 降落（位置控制）：锁住当前 xy/yaw，z 目标设为起飞点下方 0.15 m（takeoff 系换算到 odom），
+// 持续下降；落地（飞控上锁 / 贴地静止）或超时 5 s 后返回 true。
+static constexpr double LAND_BELOW_GROUND = 0.15;   // 目标点在起飞点地面以下多少米 [m]
+static constexpr double LAND_ON_GROUND_TOL = 0.04;  // 距起飞点地面多近算贴地 [m]
+static constexpr double LAND_TIMEOUT = 5.0;         // 最长下降等待 [s]
+float precision_land_init_position_x = 0;
+float precision_land_init_position_y = 0;
+float precision_land_init_yaw = 0;
+bool precision_land_init_position_flag = false;
+ros::Time precision_land_last_time;
 bool precision_land()
 {
-    const ros::Time now = ros::Time::now();
-    const double px = local_pos.pose.pose.position.x;
-    const double py = local_pos.pose.pose.position.y;
-    const double pz = local_pos.pose.pose.position.z;
-    const double vh = std::hypot(local_pos.twist.twist.linear.x,
-                                 local_pos.twist.twist.linear.y);
-    const double vz = local_pos.twist.twist.linear.z;
+	const ros::Time now = ros::Time::now();
+	if (!precision_land_init_position_flag)
+	{
+		precision_land_init_position_x = local_pos.pose.pose.position.x;
+		precision_land_init_position_y = local_pos.pose.pose.position.y;
+		precision_land_init_yaw = yaw;           // 锁存当前偏航，降落期间保持
+		precision_land_last_time = now;
+		precision_land_init_position_flag = true;
+	}
+	setpoint_raw.type_mask = MASK_POS_YAW;       // 只用位置 + yaw（忽略速度/加速度/yaw_rate）
+	setpoint_raw.coordinate_frame = 1;
+	setpoint_raw.position.x = precision_land_init_position_x;
+	setpoint_raw.position.y = precision_land_init_position_y;
+	// z 目标：起飞点地面（odom 绝对）+ 向下 0.15 m，避免依赖 odom 零点恰为 0
+	setpoint_raw.position.z = init_position_z_take_off - LAND_BELOW_GROUND;
+	setpoint_raw.yaw = precision_land_init_yaw;
+	setpoint_raw.header.stamp = now;
 
-    // 地面基准：优先用锁存的起飞点高度；未锁存时用当前高度兜底（至少能走完流程）
-    const double ground_z = flag_init_position
-                          ? static_cast<double>(init_position_z_take_off) : pz;
-
-    if (!pl_inited)
-    {
-        pl_inited        = true;
-        pl_phase         = 0;
-        pl_x             = px;
-        pl_y             = py;
-        pl_yaw           = yaw;
-        pl_z0            = pz;
-        pl_ground_z      = ground_z;
-        pl_phase_t       = now;
-        pl_mode_sent     = false;
-        pl_last_mode_req = ros::Time(0);
-        ROS_INFO("[land] start: pos(%.2f, %.2f, %.2f) h=%.2f z_ground=%.2f",
-                 px, py, pz, pz - pl_ground_z, pl_ground_z);
-    }
-
-    // ---------------- 阶段 0：刹车 ----------------
-    if (pl_phase == 0)
-    {
-        // 位置锁当前点，速度/加速度显式清零（不能留着 mission_circle 的最后一拍前馈）
-        setpoint_raw.type_mask = 2048;       // 只忽略 yaw_rate；位置/速度/加速度全有效
-        setpoint_raw.coordinate_frame = 1;
-        setpoint_raw.position.x = pl_x;
-        setpoint_raw.position.y = pl_y;
-        setpoint_raw.position.z = pz;        // 先保持当前高度
-        setpoint_raw.velocity.x = 0.0;
-        setpoint_raw.velocity.y = 0.0;
-        setpoint_raw.velocity.z = 0.0;
-        setpoint_raw.acceleration_or_force.x = 0.0;
-        setpoint_raw.acceleration_or_force.y = 0.0;
-        setpoint_raw.acceleration_or_force.z = 0.0;
-        setpoint_raw.yaw = pl_yaw;
-        setpoint_raw.header.stamp = now;
-
-        const bool brake_done = (vh < LAND_BRAKE_TOL) ||
-                                ((now - pl_phase_t).toSec() > LAND_BRAKE_TIMEOUT);
-        if (brake_done)
-        {
-            pl_phase   = 1;
-            pl_phase_t = now;
-            pl_z0      = pz;
-            ROS_INFO("[land] brake done (vh=%.2f m/s) -> descend at %.2f m/s",
-                     vh, LAND_DESCEND_SPEED);
-        }
-        return false;
-    }
-
-    // ---------------- 阶段 1：固定 xy / yaw，低速下降 ----------------
-    if (pl_phase == 1)
-    {
-        const double z_hand = pl_ground_z + LAND_HANDOVER_Z;
-        const double t      = (now - pl_phase_t).toSec();
-        double z_cmd        = pl_z0 - LAND_DESCEND_SPEED * t;
-        const bool ramping  = (z_cmd > z_hand);       // 还在下降段
-        if (!ramping) z_cmd = z_hand;                 // 到达交接高度后停住目标
-
-        setpoint_raw.type_mask = 2048;
-        setpoint_raw.coordinate_frame = 1;
-        setpoint_raw.position.x = pl_x;
-        setpoint_raw.position.y = pl_y;
-        setpoint_raw.position.z = z_cmd;
-        setpoint_raw.velocity.x = 0.0;
-        setpoint_raw.velocity.y = 0.0;
-        // 下降段给 vz 前馈：纯位置 P 跟踪斜坡有 v/Kp 的滞后（Kp≈1 → 约 0.2 m），
-        // 加前馈才跟得上；到交接高度后前馈清零，只做位置保持。
-        setpoint_raw.velocity.z = ramping ? -LAND_DESCEND_SPEED : 0.0;
-        setpoint_raw.acceleration_or_force.x = 0.0;
-        setpoint_raw.acceleration_or_force.y = 0.0;
-        setpoint_raw.acceleration_or_force.z = 0.0;
-        setpoint_raw.yaw = pl_yaw;
-        setpoint_raw.header.stamp = now;
-
-        const bool low_enough = (pz - pl_ground_z) <= (LAND_HANDOVER_Z + 0.03);
-        if (low_enough || ((now - pl_phase_t).toSec() > LAND_DESCEND_TIMEOUT))
-        {
-            pl_phase         = 2;
-            pl_phase_t       = now;
-            pl_mode_sent     = false;
-            pl_last_mode_req = ros::Time(0);
-            ROS_INFO("[land] descend done (z=%.2f, h=%.2f) -> AUTO.LAND",
-                     pz, pz - pl_ground_z);
-        }
-        return false;
-    }
-
-    // ---------------- 阶段 2：AUTO.LAND ----------------
-    // 继续保持交接高度悬停：切模式成功后飞控忽略它；切失败时它保证飞机不漂。
-    setpoint_raw.type_mask = 2048;
-    setpoint_raw.coordinate_frame = 1;
-    setpoint_raw.position.x = pl_x;
-    setpoint_raw.position.y = pl_y;
-    setpoint_raw.position.z = pl_ground_z + LAND_HANDOVER_Z;
-    setpoint_raw.velocity.x = 0.0;
-    setpoint_raw.velocity.y = 0.0;
-    setpoint_raw.velocity.z = 0.0;
-    setpoint_raw.acceleration_or_force.x = 0.0;
-    setpoint_raw.acceleration_or_force.y = 0.0;
-    setpoint_raw.acceleration_or_force.z = 0.0;
-    setpoint_raw.yaw = pl_yaw;
-    setpoint_raw.header.stamp = now;
-
-    // 请求 AUTO.LAND；失败每 1 s 重试
-    if (!pl_mode_sent && (now - pl_last_mode_req).toSec() >= 1.0)
-    {
-        static ros::NodeHandle land_nh;
-        static ros::ServiceClient set_mode_client =
-            land_nh.serviceClient<mavros_msgs::SetMode>("mavros/set_mode");
-        mavros_msgs::SetMode sm;
-        sm.request.custom_mode = "AUTO.LAND";
-        if (set_mode_client.call(sm) && sm.response.mode_sent)
-            pl_mode_sent = true;
-        pl_last_mode_req = now;
-        ROS_INFO("[land] AUTO.LAND request %s",
-                 pl_mode_sent ? "sent" : "failed, retry");
-    }
-
-    // 落地判据：飞控自动上锁，或已贴近地面且竖直速度很小
-    const bool disarmed  = !current_state.armed;
-    const bool on_ground = ((pz - pl_ground_z) < 0.04) && (std::fabs(vz) < 0.05);
-    if (disarmed || on_ground)
-    {
-        ROS_INFO("[land] touchdown (armed=%d h=%.2f vz=%.2f)",
-                 current_state.armed ? 1 : 0, pz - pl_ground_z, vz);
-        pl_inited = false;   // 复位，下次任务可复用
-        pl_phase  = 0;
-        return true;
-    }
-
-    if ((now - pl_phase_t).toSec() > LAND_AUTOLAND_TIMEOUT)
-    {
-        ROS_WARN("[land] timeout waiting touchdown, treat as done");
-        pl_inited = false;
-        pl_phase  = 0;
-        return true;
-    }
-    return false;
+	const double h  = local_pos.pose.pose.position.z - init_position_z_take_off;
+	const double vz = local_pos.twist.twist.linear.z;
+	const bool on_ground = (h < LAND_ON_GROUND_TOL) && (fabs(vz) < 0.05);
+	const bool done = !current_state.armed || on_ground ||
+					  (now - precision_land_last_time > ros::Duration(LAND_TIMEOUT));
+	if (done)
+	{
+		ROS_INFO("Precision landing complete. (armed=%d h=%.2f vz=%.2f t=%.1f s)",
+				 current_state.armed ? 1 : 0, h, vz, (now - precision_land_last_time).toSec());
+		precision_land_init_position_flag = false; // Reset for next landing
+		return true;
+	}
+	return false;
 }
 
 // 保持当前位置悬停。
@@ -478,7 +341,7 @@ bool hover(float time_duration)
         hover_yaw = yaw;
     }
     ros::Duration elapsed = ros::Time::now() - hover_last_time;
-    setpoint_raw.type_mask = /*1 + 2 + 4 */ +8 + 16 + 32 + 64 + 128 + 256 + 512 /*+ 1024 */ + 2048;
+    setpoint_raw.type_mask = MASK_POS_YAW;
     setpoint_raw.coordinate_frame = 1;
     setpoint_raw.position.x = hover_x;
     setpoint_raw.position.y = hover_y;
@@ -583,14 +446,6 @@ static ros::Time cir_t0;             // 起转时刻（软启动起点）
 static ros::Time cir_last_t;         // 上一拍时刻（算 dt）
 static bool   cir_has_last = false;  // cir_last_t 是否有效（第一拍不差分）
 
-/* wrapPi：把角度折到 (−π, π]。
- * PLL 中 φ−θ 跨 ±π 时（经过 −x 轴）atan2 会翻号，不折会出现 2π 假误差把 θ 踢飞。 */
-inline double wrapPi(double a)
-{
-    while (a >  M_PI) a -= 2.0 * M_PI;
-    while (a < -M_PI) a += 2.0 * M_PI;
-    return a;
-}
 
 /* 每次重新开始任务时清状态，防止上一趟残留污染（尤其 cir_has_last）。 */
 void circle_start()
@@ -616,7 +471,7 @@ void circle_start()
  *      w            名义角速度 (rad/s)，会被 w_cap 截断
  *      n            绕飞圈数
  *      （绕圈速度/加速度上限用全局 MISSION_V_MAX / MISSION_A_MAX，由节点从
- *        yaml 的 max_speed / max_acc 读入；点对点巡航用 CRUISE_V_MAX/A_MAX）
+ *        yaml 的 max_speed / max_acc 读入；进圆/刹停走 mission_pos_cruise（位置控制+速度前馈））
  *      dt           时间步长；<= 0 表示按 ros::Time 自行差分（默认）
  *
  *  返回：true  = 整段任务完成（到位 → 绕 n 圈 → 刹停）
@@ -635,7 +490,8 @@ bool mission_circle(double cx, double cy, double cz, double r,
 
     /*========================================================================
      *  阶段 1：飞到圆周起点
-     *  mission_pos_cruise 位置收 takeoff 系、yaw 收绝对偏航，直接给起点：
+     *  mission_pos_cruise 位置收 takeoff 系、yaw 收绝对偏航（内部走三次速度函数：
+     *  位置控制 + 速度前馈），直接给起点：
      *      (cx + r·cosθ0, cy + r·sinθ0, cz)，朝向取该点切向 θ0 + π/2
      *  这样进圆瞬间没有偏航跳变。未到位前本拍不输出任何绕圈前馈。
      *========================================================================*/
@@ -682,9 +538,8 @@ bool mission_circle(double cx, double cy, double cz, double r,
      *========================================================================*/
     if (cir_done)
     {
-        // 刹停交接：速度三次曲线接管（其内部也有“连续 1.0 s 到位”计时，
-        // 这里忽略其返回值，仅用它的 velocity/yaw 指令；完成判定由下面的
-        // circle_done_check 独立计时，两个计时并行，总等待约 1.0 s）。
+        // 刹停交接：mission_pos_cruise（位置控制+速度前馈）接管（忽略它的返回值，只让它发 setpoint）；
+        // 完成判定由下面的 circle_done_check 独立计时：连续 HOLD_SEC(1.0 s) 满足才 cir_final=true。
         mission_pos_cruise(final_x, final_y, cz, final_theta, ARRIVE_POS_TOL);
 
         // circle_done 独立计时：位置误差、偏航、水平速度同时满足并【连续 1.0 s】
